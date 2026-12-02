@@ -3,6 +3,8 @@ import {
   type AssistantMessageEvent,
   type CodexErrorDetails,
   type Context,
+  type HostedTool,
+  type ImageGeneration,
   type CodexRuntime,
   type Message,
   type Model,
@@ -172,6 +174,10 @@ function assistantOf(message: Extract<LanguageModelV4Message, { role: "assistant
           : {}),
       });
     } else if (part.type === "tool-call") {
+      // A call the backend ran itself (the image tool) is owed no
+      // function_call_output, so replaying it as a function call would leave it
+      // unanswered, which the backend refuses. It has no input to replay either.
+      if (part.providerExecuted) continue;
       const metadata = subscriptionMetadata(part.providerOptions);
       content.push({
         type: "toolCall",
@@ -191,8 +197,8 @@ function assistantOf(message: Extract<LanguageModelV4Message, { role: "assistant
       content.push(unsupportedNote(`Generated ${part.mediaType} file`));
     }
     // Custom parts and assistant-role tool results are dropped: both belong to
-    // provider-executed tools, which this transport does not offer. A dropped
-    // part must never be a throw — see unsupportedNote.
+    // provider-executed tools, whose results the backend cannot take back with
+    // `store: false`. A dropped part must never be a throw — see unsupportedNote.
   }
   return {
     role: "assistant",
@@ -295,7 +301,12 @@ export function toCodexContext(
   }
 
   const codexTools: Tool[] = [];
+  const hostedTools: HostedTool[] = [];
   for (const tool of tools ?? []) {
+    if (tool.type === "provider" && tool.id === IMAGE_GENERATION_TOOL_ID) {
+      hostedTools.push(imageGenerationTool(tool.args));
+      continue;
+    }
     if (tool.type !== "function") {
       throw new Error(`OpenAI subscription does not support provider tool ${tool.id}`);
     }
@@ -310,7 +321,49 @@ export function toCodexContext(
     ...(systems.length > 0 ? { systemPrompt: systems.join("\n\n") } : {}),
     messages,
     ...(codexTools.length > 0 ? { tools: codexTools } : {}),
+    ...(hostedTools.length > 0 ? { hostedTools } : {}),
   };
+}
+
+const IMAGE_GENERATION_TOOL_ID = "openai.image_generation";
+
+/**
+ * The AI SDK's `openai.tools.imageGeneration` options in the Responses API's
+ * wire shape. Partial images are left out: the stream carries only finished
+ * images.
+ */
+function imageGenerationTool(args: Record<string, unknown>): HostedTool {
+  const wire: Record<string, unknown> = {
+    model: args.model,
+    background: args.background,
+    input_fidelity: args.inputFidelity,
+    moderation: args.moderation,
+    output_compression: args.outputCompression,
+    output_format: args.outputFormat,
+    quality: args.quality,
+    size: args.size,
+  };
+  return { type: "image_generation", ...Object.fromEntries(Object.entries(wire).filter(([, value]) => value !== undefined)) };
+}
+
+/** The name the caller gave the image tool, which its calls and results carry. */
+function imageToolName(tools: LanguageModelV4CallOptions["tools"]): string {
+  return tools?.find((tool) => tool.type === "provider" && tool.id === IMAGE_GENERATION_TOOL_ID)?.name ?? "image_generation";
+}
+
+/** An image as the AI SDK takes a provider-executed tool's call and result. */
+function imageParts(image: ImageGeneration, toolName: string): [Extract<LanguageModelV4Content, { type: "tool-call" }>, Extract<LanguageModelV4Content, { type: "tool-result" }>] {
+  return [
+    { type: "tool-call", toolCallId: image.id, toolName, input: "{}", providerExecuted: true },
+    {
+      type: "tool-result",
+      toolCallId: image.id,
+      toolName,
+      result: { result: image.result },
+      ...(image.result === null ? { isError: true } : {}),
+      ...(image.revisedPrompt ? { providerMetadata: { [PROVIDER]: { revisedPrompt: image.revisedPrompt } } } : {}),
+    },
+  ];
 }
 
 function optionsOf(
@@ -409,8 +462,9 @@ function partMetadata(part: AssistantMessage["content"][number]): SharedV4Provid
   return undefined;
 }
 
-function contentOf(message: AssistantMessage): LanguageModelV4Content[] {
-  return message.content.map((part) => {
+function contentOf(message: AssistantMessage, imageTool: string): LanguageModelV4Content[] {
+  return message.content.flatMap((part): LanguageModelV4Content | LanguageModelV4Content[] => {
+    if (part.type === "imageGeneration") return imageParts(part, imageTool);
     if (part.type === "text") return { type: "text", text: part.text };
     if (part.type === "thinking") {
       return {
@@ -429,16 +483,18 @@ function contentOf(message: AssistantMessage): LanguageModelV4Content[] {
   });
 }
 
-function transportMetadata(): SharedV4ProviderMetadata {
-  return { [PROVIDER]: { transport: "codex-responses", api: API } };
+/** `imageGeneration` carries the image tool's tokens, which `usage` leaves out. */
+function transportMetadata(message?: AssistantMessage): SharedV4ProviderMetadata {
+  const imageGeneration = message?.imageGenerationUsage;
+  return { [PROVIDER]: { transport: "codex-responses", api: API, ...(imageGeneration ? { imageGeneration: { ...imageGeneration } } : {}) } };
 }
 
-function generateResult(message: AssistantMessage, warnings: SharedV4Warning[]): LanguageModelV4GenerateResult {
+function generateResult(message: AssistantMessage, warnings: SharedV4Warning[], imageTool: string): LanguageModelV4GenerateResult {
   return {
-    content: contentOf(message),
+    content: contentOf(message, imageTool),
     finishReason: finishReasonOf(message.stopReason),
     usage: usageOf(message.usage),
-    providerMetadata: transportMetadata(),
+    providerMetadata: transportMetadata(message),
     response: {
       id: message.responseId,
       modelId: message.responseModel ?? message.model,
@@ -453,7 +509,7 @@ function indexedPart(event: AssistantMessageEvent) {
   return event.partial.content[event.contentIndex];
 }
 
-function streamParts(event: AssistantMessageEvent): LanguageModelV4StreamPart[] {
+function streamParts(event: AssistantMessageEvent, imageTool: string): LanguageModelV4StreamPart[] {
   const index = "contentIndex" in event ? event.contentIndex : 0;
   const id = `${event.type.startsWith("thinking") ? "reasoning" : event.type.startsWith("toolcall") ? "tool" : "text"}-${index}`;
   switch (event.type) {
@@ -509,6 +565,8 @@ function streamParts(event: AssistantMessageEvent): LanguageModelV4StreamPart[] 
             : {}),
         },
       ];
+    case "image_end":
+      return imageParts(event.image, imageTool);
     case "done":
       return [
         ...(event.message.responseId
@@ -518,7 +576,7 @@ function streamParts(event: AssistantMessageEvent): LanguageModelV4StreamPart[] 
           type: "finish",
           usage: usageOf(event.message.usage),
           finishReason: finishReasonOf(event.message.stopReason),
-          providerMetadata: transportMetadata(),
+          providerMetadata: transportMetadata(event.message),
         },
       ];
     case "error":
@@ -577,7 +635,7 @@ export function createOpenAISubscriptionModel(
       if (message.stopReason === "error" || message.stopReason === "aborted") {
         throw new OpenAISubscriptionError(message.errorMessage ?? `OpenAI subscription ${message.stopReason}`, message.errorDetails);
       }
-      return generateResult(message, warningsOf(options));
+      return generateResult(message, warningsOf(options), imageToolName(options.tools));
     },
 
     async doStream(options) {
@@ -587,6 +645,7 @@ export function createOpenAISubscriptionModel(
         : cancellation.signal;
       const context = toCodexContext(options.prompt, options.tools, config.modelId, config.isModelImageMime);
       const warnings = warningsOf(options);
+      const imageTool = imageToolName(options.tools);
       // A refused token is refused before the response starts, so nothing has
       // reached the caller and the request can be sent again as if for the first time.
       let renewalFailure: { error: unknown } | undefined;
@@ -616,7 +675,7 @@ export function createOpenAISubscriptionModel(
             controller.enqueue({ type: "stream-start", warnings });
             try {
               for await (const event of events()) {
-                for (const part of streamParts(event)) controller.enqueue(part);
+                for (const part of streamParts(event, imageTool)) controller.enqueue(part);
               }
               if (renewalFailure) {
                 // Ends the call the way a backend failure does, with the renewal's own error.

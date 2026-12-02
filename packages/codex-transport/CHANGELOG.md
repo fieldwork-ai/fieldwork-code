@@ -1,3 +1,11 @@
+# 0.1.13
+
+Run OpenAI's hosted image generation tool. An `openai.tools.imageGeneration(...)` provider tool now goes to the backend as an `image_generation` tool, in the Responses API's own option names, beside the function tools; every other provider tool is still refused. A drawn image reaches the AI SDK as the tool's provider-executed call and result, `{ result: <base64> }` (`{ result: null }`, marked as an error, when the tool drew nothing), with the prompt the tool actually drew from at `providerMetadata["openai-subscription"].revisedPrompt`. Partial images are not streamed. Verified against the ChatGPT backend with `gpt-6.2-astra` and `gpt-image-2.6-sunburst`.
+
+Report the image tool's tokens. The backend counts them apart from `usage`, in `tool_usage.image_gen`, so the finish part carries them at `providerMetadata["openai-subscription"].imageGeneration` (`textInputTokens`, `imageInputTokens`, `outputTokens`), and `AssistantMessage.imageGenerationUsage` holds them on the client.
+
+Replay no provider-executed tool call. One sent back as a `function_call` would be owed a `function_call_output` it can never have, which the backend refuses, and with `store: false` the backend cannot take back the call or its result anyway.
+
 # 0.1.12
 
 Route `gpt-6.2-astra` and `gpt-6.2-sol` through the ChatGPT subscription. They succeed GPT-6 Astra and GPT-6.1 Sol (released 2026-11-17), which stay listed for conversations still pinned to them.

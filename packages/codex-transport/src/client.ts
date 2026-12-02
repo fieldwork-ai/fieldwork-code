@@ -2,7 +2,7 @@ import { websocketEvents } from "./websocket.js";
 import { sanitizeErrorText } from "./sanitize.js";
 import { randomUUID, createHash } from "node:crypto";
 import { zstdCompressSync } from "node:zlib";
-import type { AssistantMessage, AssistantMessageEvent, CodexClientOptions, CodexErrorDetails, CodexRuntime, Context, Model, ProviderStreamOptions, ToolCall, UserContent } from "./client-types.js";
+import type { AssistantMessage, AssistantMessageEvent, CodexClientOptions, CodexErrorDetails, CodexRuntime, Context, ImageGenerationUsage, Model, ProviderStreamOptions, ToolCall, UserContent } from "./client-types.js";
 
 import { CodexRequestError } from "./errors.js";
 export { CodexRequestError };
@@ -65,7 +65,7 @@ export function responsesInput(context: Context): Record<string, unknown>[] {
     else for (const part of message.content) {
       if (part.type === "text") input.push({ role: "assistant", content: [{ type: "output_text", text: part.text }] });
       else if (part.type === "toolCall") input.push({ type: "function_call", call_id: callId(part.id), name: part.name, arguments: JSON.stringify(part.arguments) });
-      else if (part.thinkingSignature) {
+      else if (part.type === "thinking" && part.thinkingSignature) {
         try {
           const item = JSON.parse(part.thinkingSignature);
           if (item?.type === "reasoning" && typeof item.encrypted_content === "string") input.push(item);
@@ -101,7 +101,10 @@ export function buildCodexRequest(model: Model, context: Context, options: Provi
   if (config.fedramp) headers.set("X-OpenAI-Fedramp", "true");
   headers.set("x-codex-routing-hint", `model=${model.id}${options.serviceTier ? `;tier=${options.serviceTier}` : ""}`);
   const input = responsesInput(context);
-  const tools = (context.tools ?? []).map(tool => ({ type: "function", name: tool.name, description: tool.description, parameters: tool.parameters, strict: false }));
+  const tools: Record<string, unknown>[] = [
+    ...(context.tools ?? []).map(tool => ({ type: "function", name: tool.name, description: tool.description, parameters: tool.parameters, strict: false })),
+    ...(context.hostedTools ?? []),
+  ];
   // The system prompt leads `input` as a developer message, as Codex sends it, and never rides
   // top-level `instructions`: from GPT-6.2 the backend appends those after `input`, outside the
   // cached prefix, so a prompt sent there is billed in full on every call.
@@ -152,6 +155,14 @@ async function* sse(body: ReadableStream<Uint8Array>): AsyncGenerator<Record<str
       }
     }
   } finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
+}
+function imageGenerationUsageOf(response: { tool_usage?: { image_gen?: { input_tokens?: number; input_tokens_details?: { image_tokens?: number; text_tokens?: number }; output_tokens?: number } } }): ImageGenerationUsage | undefined {
+  const usage = response.tool_usage?.image_gen;
+  if (!usage) return undefined;
+  const imageInputTokens = usage.input_tokens_details?.image_tokens ?? 0;
+  const textInputTokens = usage.input_tokens_details?.text_tokens ?? Math.max(0, (usage.input_tokens ?? 0) - imageInputTokens);
+  const outputTokens = usage.output_tokens ?? 0;
+  return textInputTokens + imageInputTokens + outputTokens > 0 ? { textInputTokens, imageInputTokens, outputTokens } : undefined;
 }
 export class CodexClient implements CodexRuntime {
   constructor(readonly config: CodexClientOptions) {}
@@ -242,6 +253,13 @@ export class CodexClient implements CodexRuntime {
           yield { type: "toolcall_delta", contentIndex: index, delta: event.delta ?? "", partial: message };
         } else if (event.type === "response.output_item.done") {
           const item = event.item;
+          if (item?.type === "image_generation_call") {
+            const index = message.content.length;
+            const image = { type: "imageGeneration" as const, id: item.id, result: typeof item.result === "string" && item.result ? item.result : null, ...(typeof item.revised_prompt === "string" ? { revisedPrompt: item.revised_prompt } : {}), ...(typeof item.status === "string" ? { status: item.status } : {}) };
+            message.content.push(image); ended.add(index);
+            yield { type: "image_end", contentIndex: index, image, partial: message };
+            continue;
+          }
           if (item?.type === "message") {
             for (let contentIndex = 0; contentIndex < (item.content ?? []).length; contentIndex++) {
               const content = item.content[contentIndex];
@@ -293,6 +311,8 @@ export class CodexClient implements CodexRuntime {
           message.usage.input = Math.max(0, (usage.input_tokens ?? 0) - message.usage.cacheRead);
           message.usage.output = usage.output_tokens ?? 0;
           message.usage.totalTokens = usage.total_tokens ?? (usage.input_tokens ?? 0) + (usage.output_tokens ?? 0);
+          const imageUsage = imageGenerationUsageOf(result);
+          if (imageUsage) message.imageGenerationUsage = imageUsage;
           for (let index = 0; index < message.content.length; index++) {
             if (ended.has(index)) continue;
             const part = message.content[index];

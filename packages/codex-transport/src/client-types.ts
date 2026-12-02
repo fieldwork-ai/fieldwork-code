@@ -6,6 +6,10 @@ export type UserContent = TextContent | ImageContent | DocumentContent;
 export interface DocumentContent { type: "document"; data: string; mimeType: "application/pdf"; filename: string }
 export interface ThinkingContent { type: "thinking"; thinking: string; thinkingSignature?: string }
 export interface ToolCall { type: "toolCall"; id: string; name: string; arguments: Record<string, unknown>; thoughtSignature?: string }
+/** An image the backend's hosted `image_generation` tool drew: base64 `result`, null when it drew none. */
+export interface ImageGeneration { type: "imageGeneration"; id: string; result: string | null; revisedPrompt?: string; status?: string }
+/** The image tool's own tokens, which the Responses API reports apart from `usage` (`tool_usage.image_gen`). */
+export interface ImageGenerationUsage { textInputTokens: number; imageInputTokens: number; outputTokens: number }
 export interface Usage {
   input: number; output: number; cacheRead: number; cacheWrite: number; totalTokens: number;
   cost: { input: number; output: number; cacheRead: number; cacheWrite: number; total: number };
@@ -19,15 +23,17 @@ export interface Usage {
  */
 export interface CodexErrorDetails { status?: number; code?: string; type?: string; planType?: string; resetsAt?: number; message?: string }
 export interface AssistantMessage {
-  role: "assistant"; content: (TextContent | ThinkingContent | ToolCall)[];
-  api: string; provider: string; model: string; usage: Usage;
+  role: "assistant"; content: (TextContent | ThinkingContent | ToolCall | ImageGeneration)[];
+  api: string; provider: string; model: string; usage: Usage; imageGenerationUsage?: ImageGenerationUsage;
   stopReason: "stop" | "length" | "toolUse" | "error" | "aborted";
   timestamp: number; responseId?: string; responseModel?: string; errorMessage?: string; errorDetails?: CodexErrorDetails;
 }
 export interface ToolResultMessage { role: "toolResult"; toolCallId: string; toolName: string; content: UserContent[]; isError: boolean; timestamp: number }
 export type Message = AssistantMessage | ToolResultMessage | { role: "user"; content: string | UserContent[]; timestamp: number };
 export interface Tool { name: string; description: string; parameters: Record<string, unknown> }
-export interface Context { systemPrompt?: string; messages: Message[]; tools?: Tool[] }
+/** A tool the backend runs itself, in its wire shape (`{ type: "image_generation", model, ... }`). */
+export interface HostedTool { type: "image_generation"; [option: string]: unknown }
+export interface Context { systemPrompt?: string; messages: Message[]; tools?: Tool[]; hostedTools?: HostedTool[] }
 export interface Model<T extends string = string> {
   id: string; name: string; api: T; provider: string; baseUrl: string; reasoning: boolean;
   thinkingLevelMap?: Record<string, string>; input: string[];
@@ -48,6 +54,7 @@ export type AssistantMessageEvent =
   | ({ type: "text_delta" | "thinking_delta" | "toolcall_delta"; delta: string } & Indexed)
   | ({ type: "text_end" | "thinking_end"; content: string } & Indexed)
   | ({ type: "toolcall_end"; toolCall: ToolCall } & Indexed)
+  | ({ type: "image_end"; image: ImageGeneration } & Indexed)
   | { type: "done"; reason: AssistantMessage["stopReason"]; message: AssistantMessage }
   | { type: "error"; reason: string; error: AssistantMessage };
 export interface CodexRuntime {
