@@ -1,3 +1,7 @@
+# 0.1.14
+
+Route `gpt-6.3-astra` through the ChatGPT subscription. It succeeds GPT-6.2 Astra (released 2026-12-11), which stays listed for conversations still pinned to it. The backend serves it to Codex CLI 0.177.1 and later, refusing older `version` headers; this client sends none on a model request, which is why it reaches the model, and a test now holds that.
+
 # 0.1.13
 
 Run OpenAI's hosted image generation tool. An `openai.tools.imageGeneration(...)` provider tool now goes to the backend as an `image_generation` tool, in the Responses API's own option names, beside the function tools; every other provider tool is still refused. A drawn image reaches the AI SDK as the tool's provider-executed call and result, `{ result: <base64> }` (`{ result: null }`, marked as an error, when the tool drew nothing), with the prompt the tool actually drew from at `providerMetadata["openai-subscription"].revisedPrompt`. Partial images are not streamed. Verified against the ChatGPT backend with `gpt-6.2-astra` and `gpt-image-2.6-sunburst`.
